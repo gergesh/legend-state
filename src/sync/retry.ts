@@ -56,22 +56,47 @@ export function runWithRetry<T>(
                         })
                         .catch((error: Error) => {
                             state.retryNum++;
+                            console.error(`[legend-state:retry] Error in operation (attempt ${state.retryNum}):`, {
+                                error: error.message,
+                                retryId,
+                                retryNum: state.retryNum,
+                                cancelRetry: state.cancelRetry,
+                                retryOptions
+                            });
+                            
                             if (timeoutRetry) {
                                 clearTimeout(timeoutRetry);
                             }
                             if (!state.cancelRetry) {
                                 const timeout = createRetryTimeout(retryOptions, state.retryNum, () => {
+                                    console.log(`[legend-state:retry] Executing retry ${state.retryNum} for:`, {
+                                        retryId
+                                    });
                                     value = fn(state);
                                     run();
                                 });
 
                                 if (timeout === false) {
+                                    console.error(`[legend-state:retry] Giving up after ${state.retryNum} attempts:`, {
+                                        error: error.message,
+                                        retryId
+                                    });
                                     state.cancelRetry = true;
                                     reject(error);
                                 } else {
+                                    const delayTime = calculateRetryDelay(retryOptions, state.retryNum);
+                                    console.log(`[legend-state:retry] Scheduling retry ${state.retryNum + 1} with delay ${delayTime}ms:`, {
+                                        retryId,
+                                        delayTime
+                                    });
                                     mapRetryTimeouts.set(retryId, timeout);
                                     timeoutRetry = timeout;
                                 }
+                            } else {
+                                console.log(`[legend-state:retry] Retry cancelled for:`, {
+                                    retryId,
+                                    error: error.message
+                                });
                             }
                         });
                 };

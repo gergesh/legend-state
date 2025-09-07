@@ -163,10 +163,28 @@ function handleSupabaseError(
     onError: (error: Error, params: SyncedErrorParams) => void,
     params: CrudErrorParams,
 ) {
+    console.error(`[legend-state:supabase] Handling Supabase error:`, {
+        message: error.message,
+        code: error.code,
+        details: error.details,
+        hint: error.hint,
+        source: params.source,
+        type: params.type
+    });
+    
     if (error.message?.includes('Failed to fetch')) {
+        console.log(`[legend-state:supabase] Network error detected, will retry:`, {
+            message: error.message,
+            source: params.source
+        });
         // Just throw to retry, don't need to report it to user
         throw error;
     } else {
+        console.error(`[legend-state:supabase] Non-recoverable error, calling onError:`, {
+            message: error.message,
+            code: error.code,
+            source: params.source
+        });
         (onError as CrudOnErrorFn)(new Error(error.message), params);
     }
 }
@@ -253,6 +271,13 @@ export function syncedSupabase<
                 ? wrapSupabaseFn(listParam, 'list')
                 : async (params: SyncedGetParams<TRemote>) => {
                       const { lastSync, onError } = params;
+                      
+                      console.log(`[legend-state:supabase] Listing records from ${collection}:`, {
+                          lastSync: lastSync ? new Date(lastSync).toISOString() : 'none',
+                          changesSince,
+                          retryNum: params.retryNum || 0
+                      });
+                      
                       const clientSchema = schema ? client.schema(schema as string) : client;
                       const from = clientSchema.from(collection);
                       let select = selectFn ? selectFn(from) : from.select();
@@ -260,16 +285,34 @@ export function syncedSupabase<
                       // in last-sync mode, filter for rows updated more recently than the last sync
                       if (changesSince === 'last-sync' && lastSync) {
                           const date = new Date(lastSync).toISOString();
+                          console.log(`[legend-state:supabase] Filtering ${collection} for changes since:`, {
+                              lastSyncDate: date,
+                              fieldUpdatedAt
+                          });
                           select = select.gt(fieldUpdatedAt!, date);
                       }
                       // filter with filter parameter
                       if (filter) {
+                          console.log(`[legend-state:supabase] Applying custom filter to ${collection} query`);
                           select = filter(select, params);
                       }
                       const { data, error } = await select;
                       if (data) {
+                          console.log(`[legend-state:supabase] Successfully listed records from ${collection}:`, {
+                              count: data.length,
+                              recordIds: data.map(item => item[fieldId]).slice(0, 10), // Log first 10 IDs
+                              hasMore: data.length > 10
+                          });
                           return (data! || []) as SupabaseRowOf<Client, Collection, SchemaName>[];
                       } else if (error) {
+                          console.error(`[legend-state:supabase] Failed to list records from ${collection}:`, {
+                              error: error.message,
+                              code: error.code,
+                              details: error.details,
+                              hint: error.hint,
+                              retryNum: params.retryNum || 0
+                          });
+                          
                           handleSupabaseError(error, onError, {
                               getParams: params,
                               source: 'list',
@@ -286,12 +329,44 @@ export function syncedSupabase<
         : !actions || actions.includes('create')
           ? async (input: SupabaseRowOf<Client, Collection, SchemaName>, params: SyncedSetParams<TRemote>) => {
                 const { onError } = params;
+                const inputId = input[fieldId];
+                
+                console.log(`[legend-state:supabase] Creating record in ${collection}:`, {
+                    id: inputId,
+                    input: JSON.stringify(input),
+                    retryNum: params.retryNum || 0
+                });
+                
                 const res = await client.from(collection).insert(input).select();
                 const { data, error } = res;
                 if (data) {
                     const created = data[0];
+                    console.log(`[legend-state:supabase] Successfully created record in ${collection}:`, {
+                        id: inputId,
+                        createdId: created[fieldId],
+                        created: JSON.stringify(created)
+                    });
                     return created;
                 } else if (error) {
+                    console.error(`[legend-state:supabase] Failed to create record in ${collection}:`, {
+                        id: inputId,
+                        error: error.message,
+                        code: error.code,
+                        details: error.details,
+                        hint: error.hint,
+                        input: JSON.stringify(input),
+                        retryNum: params.retryNum || 0
+                    });
+                    
+                    // Check for duplicate key conflicts
+                    if (error.code === '23505' || error.message?.includes('duplicate') || error.message?.includes('already exists')) {
+                        console.warn(`[legend-state:supabase] Detected duplicate key conflict for ${collection}:`, {
+                            id: inputId,
+                            errorCode: error.code,
+                            errorMessage: error.message
+                        });
+                    }
+                    
                     handleSupabaseError(error, onError, {
                         setParams: params,
                         source: 'create',
@@ -310,12 +385,35 @@ export function syncedSupabase<
                 ? wrapSupabaseFn(updateParam, 'update')
                 : async (input: SupabaseRowOf<Client, Collection, SchemaName>, params: SyncedSetParams<TRemote>) => {
                       const { onError } = params;
+                      const inputId = input[fieldId];
+                      
+                      console.log(`[legend-state:supabase] Updating record in ${collection}:`, {
+                          id: inputId,
+                          input: JSON.stringify(input),
+                          retryNum: params.retryNum || 0
+                      });
+                      
                       const res = await client.from(collection).update(input).eq(fieldId, input[fieldId]).select();
                       const { data, error } = res;
                       if (data) {
-                          const created = data[0];
-                          return created;
+                          const updated = data[0];
+                          console.log(`[legend-state:supabase] Successfully updated record in ${collection}:`, {
+                              id: inputId,
+                              updated: JSON.stringify(updated),
+                              rowsAffected: data.length
+                          });
+                          return updated;
                       } else if (error) {
+                          console.error(`[legend-state:supabase] Failed to update record in ${collection}:`, {
+                              id: inputId,
+                              error: error.message,
+                              code: error.code,
+                              details: error.details,
+                              hint: error.hint,
+                              input: JSON.stringify(input),
+                              retryNum: params.retryNum || 0
+                          });
+                          
                           handleSupabaseError(error, onError, {
                               setParams: params,
                               source: 'update',
@@ -359,8 +457,19 @@ export function syncedSupabase<
     const subscribe = realtime
         ? ({ node, value$, update }: SyncedSubscribeParams<TRemote[]>) => {
               const { filter, schema } = (isObject(realtime) ? realtime : {}) as { schema?: string; filter?: string };
+              const channelName = `LS_${node.key || ''}${channelNum++}`;
+              
+              console.log(`[legend-state:supabase] Setting up realtime subscription for ${collection}:`, {
+                  channelName,
+                  schema: schema || 'public',
+                  filter: filter || 'none',
+                  fieldId,
+                  fieldUpdatedAt,
+                  fieldCreatedAt
+              });
+              
               const channel = client
-                  .channel(`LS_${node.key || ''}${channelNum++}`)
+                  .channel(channelName)
                   .on(
                       'postgres_changes',
                       {
@@ -371,8 +480,15 @@ export function syncedSupabase<
                       },
                       (payload) => {
                           const { eventType, new: value, old } = payload;
+                          console.log(`[legend-state:supabase] Received realtime event for ${collection}:`, {
+                              eventType,
+                              recordId: value?.[fieldId] || old?.[fieldId],
+                              channelName
+                          });
+                          
                           if (eventType === 'INSERT' || eventType === 'UPDATE') {
-                              const cur = value$.peek()?.[value[fieldId]];
+                              const recordId = value[fieldId];
+                              const cur = value$.peek()?.[recordId];
                               let isOk = !fieldUpdatedAt;
                               let lastSync = undefined;
                               if (!isOk) {
@@ -387,17 +503,37 @@ export function syncedSupabase<
                                   lastSync = +new Date(valueDateStr);
 
                                   isOk = valueDateStr && (!curDateStr || lastSync > +new Date(curDateStr));
+                                  
+                                  console.log(`[legend-state:supabase] Timestamp comparison for ${collection} record ${recordId}:`, {
+                                      eventType,
+                                      currentTimestamp: curDateStr,
+                                      newTimestamp: valueDateStr,
+                                      isNewer: isOk,
+                                      lastSync
+                                  });
                               }
                               // Check if new or newer than last seen locally
                               if (isOk) {
+                                  console.log(`[legend-state:supabase] Applying realtime update for ${collection} record ${recordId}:`, {
+                                      eventType,
+                                      value: JSON.stringify(value),
+                                      lastSync
+                                  });
                                   // Update local with the new value
                                   update({
                                       value: [value as TRemote],
                                       lastSync,
                                       mode: 'merge',
                                   });
+                              } else {
+                                  console.log(`[legend-state:supabase] Ignoring realtime update for ${collection} record ${recordId} (not newer):`, {
+                                      eventType,
+                                      recordId
+                                  });
                               }
                           } else if (eventType === 'DELETE') {
+                              const recordId = old[fieldId];
+                              console.log(`[legend-state:supabase] Applying realtime delete for ${collection} record ${recordId}`);
                               old[symbolDelete as any] = true;
                               update({
                                   value: [old as TRemote],
@@ -407,7 +543,10 @@ export function syncedSupabase<
                   )
                   .subscribe();
 
-              return () => channel.unsubscribe();
+              return () => {
+                  console.log(`[legend-state:supabase] Unsubscribing from realtime channel ${channelName} for ${collection}`);
+                  channel.unsubscribe();
+              };
           }
         : undefined;
 

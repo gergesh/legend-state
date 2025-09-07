@@ -165,16 +165,27 @@ function retrySet(
     actionFn: (value: any, params: SyncedSetParams<any>) => Promise<any>,
     saveResult: (itemKey: string, itemValue: any, result: any, isCreate: boolean, change: Change) => void,
 ) {
+    console.log(`[legend-state:crud] Setting up retry for ${action}:`, {
+        itemKey,
+        retryConfig: retry,
+        hasQueuedCreate: queuedRetries.create.has(itemKey),
+        hasQueuedUpdate: queuedRetries.update.has(itemKey),
+        hasQueuedDelete: queuedRetries.delete.has(itemKey)
+    });
+    
     // If delete then remove from create/update, and vice versa
     if (action === 'delete') {
         if (queuedRetries.create.has(itemKey)) {
+            console.log(`[legend-state:crud] Removing queued create for ${itemKey} due to delete`);
             queuedRetries.create.delete(itemKey);
         }
         if (queuedRetries.update.has(itemKey)) {
+            console.log(`[legend-state:crud] Removing queued update for ${itemKey} due to delete`);
             queuedRetries.update.delete(itemKey);
         }
     } else {
         if (queuedRetries.delete.has(itemKey)) {
+            console.log(`[legend-state:crud] Removing queued delete for ${itemKey} due to ${action}`);
             queuedRetries.delete.delete(itemKey);
         }
     }
@@ -182,6 +193,7 @@ function retrySet(
     // Get the currently queued value and assigned the new changes onto it
     const queuedRetry = queuedRetries[action]!.get(itemKey);
     if (queuedRetry) {
+        console.log(`[legend-state:crud] Merging with existing queued ${action} for ${itemKey}`);
         itemValue = Object.assign(queuedRetry, itemValue);
     }
 
@@ -193,8 +205,17 @@ function retrySet(
 
     return runWithRetry(paramsWithChanges, retry, 'create_' + itemKey, () =>
         actionFn!(itemValue, paramsWithChanges).then((result) => {
+            console.log(`[legend-state:crud] Successfully completed ${action} for ${itemKey}, removing from queue`);
             queuedRetries[action]!.delete(itemKey);
-            return saveResult(itemKey, clonedValue, result as any, true, change);
+            return saveResult(itemKey, clonedValue, result as any, action === 'create', change);
+        }).catch((error) => {
+            console.error(`[legend-state:crud] Failed ${action} for ${itemKey}:`, {
+                error: error.message,
+                itemKey,
+                action,
+                willRetry: !!retry
+            });
+            throw error;
         }),
     );
 }
@@ -516,28 +537,47 @@ export function syncedCrud<TRemote extends object, TLocal = TRemote, TAsOption e
                               }
                           }
                           itemsChanged?.forEach(([item, prev, fullValue]) => {
+                              const id = item[fieldId];
                               const isCreate =
-                                  !pendingCreates.has(item[fieldId]) &&
+                                  !pendingCreates.has(id) &&
                                   (fieldCreatedAt
                                       ? !item[fieldCreatedAt!] && !prev?.[fieldCreatedAt!]
                                       : fieldUpdatedAt
                                         ? !item[fieldUpdatedAt] && !prev?.[fieldCreatedAt!]
                                         : isNullOrUndefined(prev));
+                              
+                              console.log(`[legend-state:crud] Processing item change:`, {
+                                  id,
+                                  isCreate,
+                                  hasPendingCreate: pendingCreates.has(id),
+                                  hasCreateFn: !!createFn,
+                                  hasUpdateFn: !!updateFn,
+                                  fieldCreatedAt,
+                                  fieldUpdatedAt,
+                                  itemCreatedAt: item[fieldCreatedAt!],
+                                  itemUpdatedAt: item[fieldUpdatedAt!],
+                                  prevCreatedAt: prev?.[fieldCreatedAt!],
+                                  prevUpdatedAt: prev?.[fieldUpdatedAt!]
+                              });
+                              
                               if (isCreate) {
-                                  if (!item[fieldId]) {
-                                      console.error('[legend-state]: added item without an id');
+                                  if (!id) {
+                                      console.error('[legend-state:crud] Added item without an id:', item);
                                   }
                                   if (createFn) {
-                                      const id = item[fieldId];
+                                      console.log(`[legend-state:crud] Queueing create for item:`, { id });
                                       changesById.set(id, change);
                                       pendingCreates.add(id);
                                       creates.set(id, item);
                                   } else {
-                                      console.warn('[legend-state] missing create function');
+                                      console.warn('[legend-state:crud] Missing create function for item:', { id });
                                   }
                               } else {
                                   if (updateFn) {
-                                      const id = item[fieldId];
+                                      console.log(`[legend-state:crud] Queueing update for item:`, { 
+                                          id,
+                                          hasExistingUpdate: updates.has(id)
+                                      });
                                       changesById.set(id, change);
                                       updates.set(id, updates.has(id) ? Object.assign(updates.get(id)!, item) : item);
                                       updateFullValues.set(
@@ -547,7 +587,7 @@ export function syncedCrud<TRemote extends object, TLocal = TRemote, TAsOption e
                                               : fullValue,
                                       );
                                   } else {
-                                      console.warn('[legend-state] missing update function');
+                                      console.warn('[legend-state:crud] Missing update function for item:', { id });
                                   }
                               }
                           });
@@ -655,6 +695,7 @@ export function syncedCrud<TRemote extends object, TLocal = TRemote, TAsOption e
                               createFn!,
                               saveResult,
                           ).then(() => {
+                              console.log(`[legend-state:crud] Removing ${itemKey} from pendingCreates set`);
                               pendingCreates.delete(itemKey);
                           });
                       }),

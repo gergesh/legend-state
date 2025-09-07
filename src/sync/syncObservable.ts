@@ -878,10 +878,20 @@ async function loadLocal<T>(
         const metadata = persistPlugin.getMetadata(table, config);
 
         if (metadata) {
+            console.log(`[legend-state:sync] Loading metadata from local persistence:`, {
+                lastSync: metadata.lastSync ? new Date(metadata.lastSync).toISOString() : 'none',
+                hasPending: !!metadata.pending,
+                pendingKeys: metadata.pending ? Object.keys(metadata.pending) : [],
+                nodeKey: node.key
+            });
             metadatas.set(value$, metadata);
             localState.pendingChanges = metadata.pending;
             syncState$.assign({
                 lastSync: metadata.lastSync,
+            });
+        } else {
+            console.log(`[legend-state:sync] No metadata found in local persistence:`, {
+                nodeKey: node.key
             });
         }
 
@@ -939,7 +949,13 @@ async function loadLocal<T>(
     // TODOV3 Remove
     nodeValue.clearPersist = nodeValue.resetPersistence;
 
-    syncState$.isPersistLoaded.set(!(syncStateValue.numPendingLocalLoads! > 0));
+    const isPersistLoaded = !(syncStateValue.numPendingLocalLoads! > 0);
+    console.log(`[legend-state:sync] Setting isPersistLoaded:`, {
+        isPersistLoaded,
+        numPendingLocalLoads: syncStateValue.numPendingLocalLoads,
+        nodeKey: node.key
+    });
+    syncState$.isPersistLoaded.set(isPersistLoaded);
 }
 
 export function syncObservable<T>(
@@ -1001,10 +1017,21 @@ export function syncObservable<T>(
     let isWaitingForLoad = !!syncOptions.get;
     if (isWaitingForLoad) {
         syncStateValue.numPendingRemoteLoads = (syncStateValue.numPendingRemoteLoads || 0) + 1;
+        console.log(`[legend-state:sync] Incrementing numPendingRemoteLoads:`, {
+            newCount: syncStateValue.numPendingRemoteLoads,
+            hasGet: !!syncOptions.get,
+            nodeKey: node.key
+        });
     }
     // This node may already be loading from a previous syncObservable call so only set it to loaded
     // if not already loading and nothing to load here
-    syncState$.isLoaded.set(!syncState$.numPendingRemoteLoads.peek());
+    const shouldBeLoaded = !syncState$.numPendingRemoteLoads.peek();
+    console.log(`[legend-state:sync] Setting initial isLoaded state:`, {
+        isLoaded: shouldBeLoaded,
+        numPendingRemoteLoads: syncState$.numPendingRemoteLoads.peek(),
+        nodeKey: node.key
+    });
+    syncState$.isLoaded.set(shouldBeLoaded);
 
     let isSynced = false;
     let isSubscribed = false;
@@ -1016,6 +1043,13 @@ export function syncObservable<T>(
             const keys = Object.keys(pending);
             const value = getNodeValue(node);
 
+            console.log(`[legend-state:sync] Applying pending changes:`, {
+                pendingKeys: keys,
+                nodeKey: node.key,
+                isApplyingPendingAfterSync,
+                currentValue: JSON.stringify(value).slice(0, 200) + (JSON.stringify(value).length > 200 ? '...' : '')
+            });
+
             // Bundle up all the changes from pending
             const changes: Change[] = [];
             for (let i = 0; i < keys.length; i++) {
@@ -1023,12 +1057,25 @@ export function syncObservable<T>(
                 const path = key.split('/').filter((p) => p !== '');
                 const { p, t, v } = pending[key];
                 const valueAtPath = getValueAtPath(value, path);
-                if (isApplyingPendingAfterSync || !deepEqual(valueAtPath, v)) {
+                const isEqual = deepEqual(valueAtPath, v);
+                
+                console.log(`[legend-state:sync] Processing pending change:`, {
+                    key,
+                    path,
+                    currentValue: JSON.stringify(valueAtPath),
+                    pendingValue: JSON.stringify(v),
+                    previousValue: JSON.stringify(p),
+                    isEqual,
+                    willApply: isApplyingPendingAfterSync || !isEqual
+                });
+                
+                if (isApplyingPendingAfterSync || !isEqual) {
                     changes.push({ path, valueAtPath: v, prevAtPath: p, pathTypes: t });
                 }
             }
 
             if (changes.length > 0) {
+                console.log(`[legend-state:sync] Applying ${changes.length} pending changes to sync remotely`);
                 localState.isApplyingPending = true;
                 // Send the changes into onObsChange so that they get synced remotely
                 onObsChange(obs$, syncState$, localState, syncOptions, {
@@ -1039,7 +1086,15 @@ export function syncObservable<T>(
                     changes,
                 });
                 localState.isApplyingPending = false;
+            } else {
+                console.log(`[legend-state:sync] No pending changes to apply (all current)`);
             }
+        } else {
+            console.log(`[legend-state:sync] No pending changes to apply:`, {
+                hasPending: !!pending,
+                isEmpty: isEmpty(pending),
+                nodeKey: node.key
+            });
         }
     };
 
@@ -1183,14 +1238,21 @@ export function syncObservable<T>(
                                             params.mode ||= syncOptions.mode || 'merge';
                                             onChange(params);
 
-                                            // If no get then we need to set the loaded state
-                                            if (!syncState$.isLoaded.peek()) {
-                                                syncState$.assign({
-                                                    isLoaded: syncStateValue.numPendingRemoteLoads! < 1,
-                                                    error: undefined,
-                                                    isGetting: syncStateValue.numPendingGets! > 0,
-                                                });
-                                            }
+                            // If no get then we need to set the loaded state
+                            if (!syncState$.isLoaded.peek()) {
+                                const newIsLoaded = syncStateValue.numPendingRemoteLoads! < 1;
+                                console.log(`[legend-state:sync] Setting isLoaded from subscribe update:`, {
+                                    isLoaded: newIsLoaded,
+                                    numPendingRemoteLoads: syncStateValue.numPendingRemoteLoads,
+                                    numPendingGets: syncStateValue.numPendingGets,
+                                    nodeKey: node.key
+                                });
+                                syncState$.assign({
+                                    isLoaded: newIsLoaded,
+                                    error: undefined,
+                                    isGetting: syncStateValue.numPendingGets! > 0,
+                                });
+                            }
                                         });
                                     },
                                 );
@@ -1281,6 +1343,10 @@ export function syncObservable<T>(
                             if (isWaitingForLoad) {
                                 isWaitingForLoad = false;
                                 syncStateValue.numPendingRemoteLoads!--;
+                                console.log(`[legend-state:sync] Decremented numPendingRemoteLoads after get:`, {
+                                    newCount: syncStateValue.numPendingRemoteLoads,
+                                    nodeKey: node.key
+                                });
                             }
                             // If this is from an older Promise than one that resolved already,
                             // ignore it as the newer one wins
@@ -1299,8 +1365,16 @@ export function syncObservable<T>(
                                 modeBeforeReset = undefined;
                             }
 
+                            const newIsLoaded = syncStateValue.numPendingRemoteLoads! < 1;
+                            console.log(`[legend-state:sync] Updating sync state after get:`, {
+                                isLoaded: newIsLoaded,
+                                numPendingRemoteLoads: syncStateValue.numPendingRemoteLoads,
+                                numPendingGets: syncStateValue.numPendingGets,
+                                nodeKey: node.key
+                            });
+
                             syncState$.assign({
-                                isLoaded: syncStateValue.numPendingRemoteLoads! < 1,
+                                isLoaded: newIsLoaded,
                                 error: undefined,
                                 isGetting: syncStateValue.numPendingGets! > 0,
                             });
